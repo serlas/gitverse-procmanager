@@ -1,11 +1,25 @@
 """Small foreground runner for trusted .service files (not a systemd daemon)."""
 import argparse
 import datetime
+from dataclasses import dataclass
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
 import time
+
+
+RETRY_DIRECTIVE = "x-procmanager-maxretries"
+RETRY_KEY = re.compile(r"x-procmanager-maxretries(?![\w-])", re.IGNORECASE)
+RETRY_VALUES = {str(n) for n in range(11)}
+
+
+@dataclass(frozen=True)
+class UnitSpec:
+    command: list[str]
+    dependencies: list[str]
+    max_retries: int
 
 
 class ProcessManager:
@@ -13,7 +27,7 @@ class ProcessManager:
         self.repo = Path(repo_path).resolve()
         if not self.repo.is_dir():
             raise ValueError(f"Unit directory does not exist: {repo_path}")
-        self.commands = {}
+        self.units = {}
         self.processes = {}
 
     def git(self, *args):
@@ -36,22 +50,37 @@ class ProcessManager:
                 or path.resolve() != path or not path.is_file()):
             raise ValueError(f"Invalid or missing unit: {name}")
         values = {}
+        section = ""
+        retry_limit = None
         for raw in path.read_text(encoding="utf-8").splitlines():
             line = raw.strip()
-            if line and not line.startswith(("#", ";")) and "=" in line:
-                key, value = line.split("=", 1)
-                values[key.strip().lower()] = value.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1].lower()
+                continue
+            key, equals, value = line.partition("=")
+            key, value = key.strip().lower(), value.strip()
+            # Catch a recognizable retry directive even when its assignment is malformed.
+            if RETRY_KEY.match(line):
+                if (not equals or key != RETRY_DIRECTIVE or section != "service"
+                        or retry_limit is not None or value not in RETRY_VALUES):
+                    raise ValueError(f"{name}: X-ProcManager-MaxRetries must appear once "
+                                     "in [Service] and be assigned an integer from 0 to 10")
+                retry_limit = int(value)
+            elif equals:
+                values[key] = value
         try:
             cmd = shlex.split(values.get("execstart", ""))
         except ValueError as exc:
             raise ValueError(f"{name}: invalid ExecStart: {exc}") from exc
         if not cmd or not cmd[0]:
             raise ValueError(f"{name}: missing ExecStart")
-        return cmd, values.get("after", "").split()
+        return UnitSpec(cmd, values.get("after", "").split(), 3 if retry_limit is None else retry_limit)
 
     def plan(self, unit_path):
         """Validate the entire dependency graph before launching anything."""
-        self.commands.clear()
+        self.units.clear()
         visiting = []
         order = []
 
@@ -59,15 +88,15 @@ class ProcessManager:
             name = str(Path(name))
             if name in visiting:
                 raise ValueError("Dependency cycle: " + " -> ".join([*visiting, name]))
-            if name in self.commands:
+            if name in self.units:
                 return
-            cmd, deps = self.read_unit(name)
+            spec = self.read_unit(name)
             visiting.append(name)
-            for dep in deps:
+            for dep in spec.dependencies:
                 if not dep.endswith(".target"):  # systemd targets aren't local processes
                     visit(dep)
             visiting.pop()
-            self.commands[name] = cmd
+            self.units[name] = spec
             order.append(name)
 
         visit(unit_path)
@@ -81,7 +110,7 @@ class ProcessManager:
                  "--", unit_path)
 
     def start_unit(self, unit_path, retries=0):
-        proc = subprocess.Popen(self.commands[unit_path], cwd=self.repo)
+        proc = subprocess.Popen(self.units[unit_path].command, cwd=self.repo)
         self.processes[unit_path] = (proc, retries)
         print(f"Started {unit_path} with PID {proc.pid}", flush=True)
         self.commit_change(unit_path, "started" if not retries else f"restarted (attempt {retries})")
@@ -97,7 +126,7 @@ class ProcessManager:
                     if code is None:
                         continue
                     del self.processes[name]
-                    if code and retries < 3:
+                    if code and retries < self.units[name].max_retries:
                         self.start_unit(name, retries + 1)
                     else:
                         self.commit_change(name, f"stopped (exit {code})")
