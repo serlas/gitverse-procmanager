@@ -165,6 +165,34 @@ class CLITest(unittest.TestCase):
         self.assertEqual(self.cli("check").returncode, 1)
         self.assertFalse((self.units / ".git").exists())
 
+    def test_malformed_retry_assignment_is_not_silently_ignored(self):
+        cmd = self.fixture("from pathlib import Path; Path('unexpected').touch()")
+        self.unit("test.service", cmd, "dep.service")
+        for line in ("X-ProcManager-MaxRetries", "X-ProcManager-MaxRetries 0",
+                     "X-ProcManager-MaxRetries: 0", "X-ProcManager-MaxRetries : 0",
+                     "x-procmanager-maxretries : =0"):
+            with self.subTest(line=line):
+                self.unit("dep.service", cmd)
+                with (self.units / "dep.service").open("a", encoding="utf-8") as file:
+                    file.write(line + "\n")
+                for action in ("check", "start"):
+                    out = self.cli(action)
+                    self.assertEqual(out.returncode, 1)
+                    self.assertIn("X-ProcManager-MaxRetries", out.stderr)
+                self.assertFalse((self.units / ".git").exists())
+                self.assertFalse((self.units / "unexpected").exists())
+
+    def test_retry_keyword_in_comments_or_other_keys_is_not_a_directive(self):
+        self.unit("test.service", self.fixture("raise SystemExit(73)"))
+        with (self.units / "test.service").open("a", encoding="utf-8") as file:
+            file.write("# X-ProcManager-MaxRetries 0\n"
+                       ";X-ProcManager-MaxRetries: 0\n"
+                       "X-ProcManager-MaxRetries-Example=not-a-directive\n")
+        self.append_policy("test.service", "0")
+        out = self.cli("check")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse((self.units / ".git").exists())
+
     def test_independent_stop_and_restart_fail_without_creating_a_repo(self):
         for action in ["stop", "restart"]:
             with self.subTest(action=action):

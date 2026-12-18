@@ -3,10 +3,16 @@ import argparse
 import datetime
 from dataclasses import dataclass
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
 import time
+
+
+RETRY_DIRECTIVE = "x-procmanager-maxretries"
+RETRY_KEY = re.compile(r"x-procmanager-maxretries(?![\w-])", re.IGNORECASE)
+RETRY_VALUES = {str(n) for n in range(11)}
 
 
 @dataclass(frozen=True)
@@ -48,20 +54,22 @@ class ProcessManager:
         retry_limit = None
         for raw in path.read_text(encoding="utf-8").splitlines():
             line = raw.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
             if line.startswith("[") and line.endswith("]"):
                 section = line[1:-1].lower()
                 continue
-            if line and not line.startswith(("#", ";")) and "=" in line:
-                key, value = line.split("=", 1)
-                key, value = key.strip().lower(), value.strip()
-                if key == "x-procmanager-maxretries":
-                    if (section != "service" or retry_limit is not None
-                            or value not in {str(n) for n in range(11)}):
-                        raise ValueError(f"{name}: X-ProcManager-MaxRetries must appear once "
-                                         "in [Service] and be an integer from 0 to 10")
-                    retry_limit = int(value)
-                else:
-                    values[key] = value
+            key, equals, value = line.partition("=")
+            key, value = key.strip().lower(), value.strip()
+            # Catch a recognizable retry directive even when its assignment is malformed.
+            if RETRY_KEY.match(line):
+                if (not equals or key != RETRY_DIRECTIVE or section != "service"
+                        or retry_limit is not None or value not in RETRY_VALUES):
+                    raise ValueError(f"{name}: X-ProcManager-MaxRetries must appear once "
+                                     "in [Service] and be assigned an integer from 0 to 10")
+                retry_limit = int(value)
+            elif equals:
+                values[key] = value
         try:
             cmd = shlex.split(values.get("execstart", ""))
         except ValueError as exc:
