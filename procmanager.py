@@ -1,146 +1,148 @@
+"""Small foreground runner for trusted .service files (not a systemd daemon)."""
 import argparse
 import datetime
-import os
+from pathlib import Path
+import shlex
 import subprocess
-import threading
+import sys
 import time
-import json
-import shutil
-from collections import defaultdict
+
 
 class ProcessManager:
     def __init__(self, repo_path):
-        self.repo_path = repo_path
-        self.units = {}
+        self.repo = Path(repo_path).resolve()
+        if not self.repo.is_dir():
+            raise ValueError(f"Unit directory does not exist: {repo_path}")
+        self.commands = {}
         self.processes = {}
-        self.running = False
-        self.init_repo()
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=self.repo, check=True, capture_output=True, text=True,
+        ).stdout.strip()
 
     def init_repo(self):
-        if not os.path.exists(self.repo_path):
-            os.makedirs(self.repo_path)
-        os.chdir(self.repo_path)
+        # Don't change branches, reinitialize existing repositories, or chdir globally.
+        if not (self.repo / ".git").exists():
+            self.git("init")
+        self.git("var", "GIT_AUTHOR_IDENT")
+        self.git("var", "GIT_COMMITTER_IDENT")
+
+    def read_unit(self, name):
+        path = self.repo / name
+        if (Path(name).is_absolute() or ".." in Path(name).parts or ".git" in Path(name).parts
+                or path.suffix != ".service" or not path.resolve().is_relative_to(self.repo)
+                or path.resolve() != path or not path.is_file()):
+            raise ValueError(f"Invalid or missing unit: {name}")
+        values = {}
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if line and not line.startswith(("#", ";")) and "=" in line:
+                key, value = line.split("=", 1)
+                values[key.strip().lower()] = value.strip()
         try:
-            subprocess.run(["git", "init"], check=True, capture_output=True)
-            subprocess.run(["git", "checkout", "-b", "main"], check=True, capture_output=True)
-        except subprocess.CalledProcessError as e:
-            print(f"Failed to init repo: {e}")
-            raise
+            cmd = shlex.split(values.get("execstart", ""))
+        except ValueError as exc:
+            raise ValueError(f"{name}: invalid ExecStart: {exc}") from exc
+        if not cmd or not cmd[0]:
+            raise ValueError(f"{name}: missing ExecStart")
+        return cmd, values.get("after", "").split()
 
-    def load_units(self):
-        self.units = {}
-        for root, _, files in os.walk(self.repo_path):
-            for f in files:
-                if f.endswith(".service"):
-                    path = os.path.join(root, f)
-                    unit = {}
-                    with open(path, 'r') as uf:
-                        for line in uf:
-                            if '=' in line:
-                                key, value = line.strip().split('=', 1)
-                                unit[key.lower()] = value
-                    self.units[os.path.relpath(path, self.repo_path)] = unit
+    def plan(self, unit_path):
+        """Validate the entire dependency graph before launching anything."""
+        self.commands.clear()
+        visiting = []
+        order = []
 
-    def start_unit(self, unit_path):
-        unit = self.units.get(unit_path)
-        if not unit or 'execstart' not in unit:
-            print(f"Invalid unit {unit_path}")
-            return
-        cmd = unit['execstart'].split()
-        try:
-            process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            self.processes[unit_path] = {
-                'pid': process.pid,
-                'process': process,
-                'status': 'running',
-                'restart_count': 0
-            }
-            print(f"Started {unit_path} with PID {process.pid}")
-            self.commit_change(unit_path, "started")
-        except Exception as e:
-            print(f"Failed to start {unit_path}: {e}")
+        def visit(name):
+            name = str(Path(name))
+            if name in visiting:
+                raise ValueError("Dependency cycle: " + " -> ".join([*visiting, name]))
+            if name in self.commands:
+                return
+            cmd, deps = self.read_unit(name)
+            visiting.append(name)
+            for dep in deps:
+                if not dep.endswith(".target"):  # systemd targets aren't local processes
+                    visit(dep)
+            visiting.pop()
+            self.commands[name] = cmd
+            order.append(name)
 
-    def stop_unit(self, unit_path):
-        if unit_path in self.processes and self.processes[unit_path]['process']:
-            self.processes[unit_path]['process'].terminate()
-            self.processes[unit_path]['process'].wait()
-            del self.processes[unit_path]
-            self.commit_change(unit_path, "stopped")
-
-    def restart_unit(self, unit_path):
-        self.stop_unit(unit_path)
-        self.start_unit(unit_path)
-
-    def monitor_units(self):
-        while self.running:
-            for unit_path, info in list(self.processes.items()):
-                if info['process'].poll() is not None:
-                    exit_code = info['process'].returncode
-                    if exit_code != 0 and info['restart_count'] < 3:
-                        info['restart_count'] += 1
-                        self.start_unit(unit_path)
-                        self.commit_change(unit_path, f"restarted (exit {exit_code}, attempt {info['restart_count']})")
-                    else:
-                        del self.processes[unit_path]
-                        self.commit_change(unit_path, f"stopped (exit {exit_code})")
-            time.sleep(1)
+        visit(unit_path)
+        return order
 
     def commit_change(self, unit_path, action):
-        os.chdir(self.repo_path)
+        # Staged changes to other paths must never enter service history.
+        when = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        self.git("add", "--", unit_path)
+        self.git("commit", "--only", "--allow-empty", "-m", f"{action} {unit_path} at {when}",
+                 "--", unit_path)
+
+    def start_unit(self, unit_path, retries=0):
+        proc = subprocess.Popen(self.commands[unit_path], cwd=self.repo)
+        self.processes[unit_path] = (proc, retries)
+        print(f"Started {unit_path} with PID {proc.pid}", flush=True)
+        self.commit_change(unit_path, "started" if not retries else f"restarted (attempt {retries})")
+
+    def run(self, order):
         try:
-            subprocess.run(["git", "add", unit_path], check=True, capture_output=True)
-            msg = f"{action} {unit_path} at {datetime.datetime.utcnow().isoformat()}Z"
-            subprocess.run(["git", "commit", "-m", msg], check=True, capture_output=True)
-        except subprocess.CalledProcessError as e:
-            print(f"Commit failed: {e}")
+            self.init_repo()
+            for name in order:
+                self.start_unit(name)
+            while self.processes:
+                for name, (proc, retries) in list(self.processes.items()):
+                    code = proc.poll()
+                    if code is None:
+                        continue
+                    del self.processes[name]
+                    if code and retries < 3:
+                        self.start_unit(name, retries + 1)
+                    else:
+                        self.commit_change(name, f"stopped (exit {code})")
+                        if code:
+                            print(f"{name} exited with {code}; retry limit reached", file=sys.stderr)
+                            return 1
+                if self.processes:
+                    time.sleep(0.2)
+            return 0
+        finally:
+            # Only direct children started by this invocation, in reverse order.
+            for proc, _ in reversed(list(self.processes.values())):
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+            self.processes.clear()
 
-    def resolve_dependencies(self, unit_path):
-        unit = self.units.get(unit_path, {})
-        deps = unit.get('after', '').split()
-        return deps
 
-    def start_with_deps(self, unit_path):
-        deps = self.resolve_dependencies(unit_path)
-        for dep in deps:
-            dep_path = next((k for k in self.units if dep in k), None)
-            if dep_path and dep_path not in self.processes:
-                self.start_with_deps(dep_path)
-        if unit_path not in self.processes:
-            self.start_unit(unit_path)
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", required=True, help="directory containing trusted .service files")
+    parser.add_argument("--action", choices=["check", "start", "stop", "restart"], required=True)
+    parser.add_argument("--unit", required=True, help="unit file path relative to --repo")
+    args = parser.parse_args(argv)
+    if args.action in {"stop", "restart"}:
+        parser.error("processes belong to the foreground instance: stop it with Ctrl+C; run start again to restart")
+    try:
+        manager = ProcessManager(args.repo)
+        order = manager.plan(args.unit)
+        if args.action == "check":
+            print("\n".join(order))
+            return 0
+        return manager.run(order)
+    except KeyboardInterrupt:
+        return 130
+    except subprocess.CalledProcessError as exc:
+        print(f"Git error: {exc.stderr.strip() or exc}", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+    return 1
 
-    def health_check(self, unit_path):
-        unit = self.units.get(unit_path, {})
-        if 'healthurl' in unit:
-            try:
-                subprocess.run(["curl", "-s", "-f", unit['healthurl']], check=True, capture_output=True)
-                return True
-            except subprocess.CalledProcessError:
-                return False
-        return True
-
-    def run(self):
-        self.running = True
-        monitor_thread = threading.Thread(target=self.monitor_units)
-        monitor_thread.start()
-        while self.running:
-            time.sleep(1)
-        monitor_thread.join()
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Process Manager")
-    parser.add_argument("--repo", required=True, help="Path to Git repo")
-    parser.add_argument("--action", choices=['start', 'stop', 'restart'], required=True)
-    parser.add_argument("--unit", required=True, help="Unit file path (relative to repo)")
-    args = parser.parse_args()
-
-    manager = ProcessManager(args.repo)
-    manager.load_units()
-
-    if args.action == "start":
-        manager.start_with_deps(args.unit)
-    elif args.action == "stop":
-        manager.stop_unit(args.unit)
-    elif args.action == "restart":
-        manager.restart_unit(args.unit)
-
-    manager.run()
+    sys.exit(main())
